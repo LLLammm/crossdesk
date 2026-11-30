@@ -4,7 +4,9 @@ import UIKit
 
 enum RemoteVideoGeometry {
     private static func pixelAligned(_ rect: CGRect) -> CGRect {
-        let scale = max(UIScreen.main.scale, 1)
+        // iPhone Duo can change display scale when the device folds, so read it
+        // from the current trait collection instead of the main screen.
+        let scale = max(UITraitCollection.current.displayScale, 1)
         let minX = (rect.minX * scale).rounded() / scale
         let minY = (rect.minY * scale).rounded() / scale
         let maxX = (rect.maxX * scale).rounded() / scale

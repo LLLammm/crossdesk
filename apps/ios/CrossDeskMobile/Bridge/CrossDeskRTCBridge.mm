@@ -509,6 +509,14 @@ void OnNetworkStats(const char *peer_id, size_t peer_id_size,
   }
 }
 
+// Local receive-pipeline preference. The host enforces its own capture ceiling
+// (ScreenCapturer::kSupportsHighFrameRate) and the negotiated RemoteVideoSettings
+// frame rate is authoritative for what the host actually sends, so this value
+// only has to be high enough not to clamp the stream below the highest rate the
+// client is allowed to request (144 fps). The previous literal 60 clamped the
+// receive path independently of the negotiated setting.
+static constexpr int kReceiveVideoFrameRate = 144;
+
 MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
                   CallbackContext *context) {
   MiniRtcParams params{};
@@ -525,7 +533,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   params.enable_srtp = true;
   params.video_content_type = MiniRtcVideoContentType::ScreenContent;
   params.video_quality = MiniRtcVideoQuality::MiniRtcVideoQualityHigh;
-  params.video_frame_rate = 60;
+  params.video_frame_rate = kReceiveVideoFrameRate;
   params.video_degradation_preference = state.video_adaptation_policy;
   params.on_receive_video_buffer = nullptr;
   params.on_receive_audio_buffer = OnAudioBuffer;

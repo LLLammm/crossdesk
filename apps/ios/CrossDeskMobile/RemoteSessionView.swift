@@ -76,6 +76,10 @@ struct RemoteSessionView: View {
     @State private var statusOrbCenter: CGPoint?
     @GestureState private var statusOrbDragTranslation = CGSize.zero
 
+    /// Divided-screen ("Duo") layout: the keyboard panel reserves the bottom
+    /// band instead of covering the video. Persisted so it survives reconnects.
+    @AppStorage("iosDuoLayoutEnabled") private var duoLayoutEnabled = false
+
     var body: some View {
         let isPhone = UIDevice.current.userInterfaceIdiom == .phone
         let videoEdges: Edge.Set = hasVerticalSystemBar ? .all : (isPhone ? .bottom : [])
@@ -83,9 +87,22 @@ struct RemoteSessionView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             GeometryReader { proxy in
+                // Duo reserves the keyboard panel's height out of the video
+                // surface. `keyboardGeometry` exposes a fallback height before
+                // the native keyboard is measured, so this is non-zero on the
+                // first layout pass.
+                let duoInset: CGFloat = (duoLayoutEnabled && keyboardInputVisible)
+                    ? keyboardPanelSize(
+                        in: CGSize(width: proxy.size.width,
+                                   height: proxy.size.height + proxy.safeAreaInsets.bottom),
+                        bottomInset: proxy.safeAreaInsets.bottom).height
+                    : 0
+                let surfaceSize = CGSize(width: proxy.size.width,
+                                         height: max(0, proxy.size.height - duoInset))
+
                 ZStack(alignment: .topLeading) {
                     if let videoRect = RemoteVideoGeometry.aspectFitRect(
-                        containerSize: proxy.size,
+                        containerSize: surfaceSize,
                         videoSize: session.displayGeometrySize
                     ) {
                         ZStack(alignment: .topLeading) {
@@ -93,6 +110,7 @@ struct RemoteSessionView: View {
                                 pixelBuffer: session.pixelBuffer,
                                 frameID: session.currentVideoFrameID,
                                 captureUptime: session.frameCaptureUptime,
+                                preferredFrameRate: session.videoSettings.applied.frameRate,
                                 onFrameSubmitted: session.recordVideoFrameSubmission,
                                 pictureInPicture: session.pictureInPicture
                             )
@@ -168,14 +186,26 @@ struct RemoteSessionView: View {
                                                        deltaX: dx, deltaY: dy)
                         }
                     )
-                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .frame(width: surfaceSize.width, height: surfaceSize.height)
                     .allowsHitTesting(!gameActive && session.pixelBuffer != nil)
 
                 }
-                .frame(width: proxy.size.width, height: proxy.size.height)
+                .frame(width: surfaceSize.width, height: surfaceSize.height, alignment: .top)
                 .clipped()
-                .onAppear { surfaceFrame = proxy.frame(in: .global) }
-                .onValueChange(of: proxy.frame(in: .global)) { surfaceFrame = $0 }
+                .onAppear {
+                    surfaceFrame = CGRect(origin: proxy.frame(in: .global).origin,
+                                          size: surfaceSize)
+                }
+                .onValueChange(of: proxy.frame(in: .global)) {
+                    surfaceFrame = CGRect(origin: $0.origin, size: surfaceSize)
+                }
+                // Toggling Duo or showing/hiding the panel changes surfaceSize
+                // without moving the GeometryReader, so the virtual mouse layout
+                // needs its own update.
+                .onValueChange(of: surfaceSize) {
+                    surfaceFrame = CGRect(origin: proxy.frame(in: .global).origin,
+                                          size: $0)
+                }
             }
             // Remote pointer coordinates are measured from the left edge of the video.
             .environment(\.layoutDirection, .leftToRight)
@@ -233,6 +263,8 @@ struct RemoteSessionView: View {
                     .zIndex(50)
             }
         }
+        .onAppear { applyDuoLayoutIfNeeded() }
+        .onValueChange(of: duoLayoutEnabled) { _ in applyDuoLayoutIfNeeded() }
         .statusBarHidden(isPhone || hasVerticalSystemBar)
         .persistentSystemOverlays(isPhone ? .hidden : .automatic)
         .alert(NSLocalizedString("升级提示", comment: ""), isPresented: Binding(
@@ -600,6 +632,16 @@ struct RemoteSessionView: View {
                 }
         }
         .ignoresSafeArea(.keyboard)
+    }
+
+    /// Duo only reserves space; the band still needs the keyboard panel to fill
+    /// it. The system keyboard is excluded because it covers the whole lower
+    /// half of the screen, which defeats the split.
+    private func applyDuoLayoutIfNeeded() {
+        guard duoLayoutEnabled else { return }
+        mouseInput.releaseAll()
+        if keyboardMode == .system { keyboardMode = .computer }
+        keyboardInputVisible = true
     }
 
     private func returnToSystemKeyboard() {
@@ -1611,6 +1653,8 @@ private struct FloatingNetworkStatistics: View {
 private struct FloatingVideoSettings: View {
     @ObservedObject var session: RemoteSessionModel
     @State private var showingResolutions = false
+    @AppStorage("iosDuoLayoutEnabled") private var duoLayoutEnabled = false
+    @AppStorage("remoteVideoDisplayFrameRateLimit") private var displayFrameRateLimit = 0
 
     var body: some View {
         let display = session.displayResolutions.display(session.selectedDisplay)
@@ -1655,6 +1699,18 @@ private struct FloatingVideoSettings: View {
                        selection: Binding(
                         get: { session.videoSettings.selection.preference },
                         set: { session.updateVideoSettings(preference: $0) }
+                       ))
+            settingRow(NSLocalizedString("上下分屏", comment: ""),
+                       options: [NSLocalizedString("关闭", comment: ""), NSLocalizedString("开启", comment: "")],
+                       values: [0, 1], selection: Binding(
+                        get: { duoLayoutEnabled ? 1 : 0 },
+                        set: { duoLayoutEnabled = $0 == 1 }
+                       ))
+            settingRow(NSLocalizedString("显示帧率上限", comment: ""),
+                       options: [NSLocalizedString("不限制", comment: ""), "30 fps", "60 fps", "90 fps", "120 fps"],
+                       values: [0, 30, 60, 90, 120], selection: Binding(
+                        get: { displayFrameRateLimit },
+                        set: { displayFrameRateLimit = $0 }
                        ))
         }
         .padding(.vertical, 2)

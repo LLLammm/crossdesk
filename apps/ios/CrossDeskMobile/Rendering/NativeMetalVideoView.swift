@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import CoreMedia
 import CoreVideo
+import QuartzCore
 import SwiftUI
 import UIKit
 
@@ -12,14 +13,33 @@ import UIKit
 /// on a physical device even though VideoToolbox is producing valid frames.
 struct NativeVideoView: UIViewRepresentable {
     @Environment(\.scenePhase) private var scenePhase
+
+    /// Client-side display cap, separate from the capture frame rate that
+    /// `RemoteVideoSettings` negotiates with the host over the wire. `0`
+    /// leaves the display layer unthrottled so existing behaviour is kept.
+    @AppStorage("remoteVideoDisplayFrameRateLimit") private var displayFrameRateLimit: Int = 0
+
     let pixelBuffer: CVPixelBuffer?
     let frameID: UInt64
     let captureUptime: TimeInterval
+    /// Rate negotiated with the host, used to state the ProMotion intent.
+    /// `0` leaves the panel on its default cadence.
+    let preferredFrameRate: Int
     let onFrameSubmitted: (UInt64, TimeInterval) -> Void
     let pictureInPicture: RemotePictureInPicture
 
+    /// The display cap is an upper bound on top of the negotiated rate; the
+    /// display link must follow whichever is lower.
+    private var effectiveFrameRate: Int {
+        guard preferredFrameRate > 0 else { return 0 }
+        guard displayFrameRateLimit > 0 else { return preferredFrameRate }
+        return min(preferredFrameRate, displayFrameRateLimit)
+    }
+
     func makeUIView(context: Context) -> SampleBufferVideoView {
         let view = SampleBufferVideoView(frame: .zero)
+        view.frameRateLimit = displayFrameRateLimit
+        view.preferredFrameRate = effectiveFrameRate
         pictureInPicture.attach(view)
         return view
     }
@@ -27,6 +47,8 @@ struct NativeVideoView: UIViewRepresentable {
     func updateUIView(_ uiView: SampleBufferVideoView, context: Context) {
         // Background frames go straight from the RTC delegate to the display
         // layer: SwiftUI does not promise view updates while backgrounded.
+        uiView.frameRateLimit = displayFrameRateLimit
+        uiView.preferredFrameRate = effectiveFrameRate
         guard scenePhase != .background, !pictureInPicture.isPaused else { return }
         if uiView.display(pixelBuffer, isActive: true) {
             onFrameSubmitted(frameID, captureUptime)
@@ -184,6 +206,52 @@ final class SampleBufferVideoView: UIView {
     private var submittedFrames: UInt64 = 0
     private var droppedFrames: UInt64 = 0
 
+    /// Frames arriving faster than this are discarded before they reach the
+    /// display layer. `0` disables the cap. The remote capture frame rate is
+    /// negotiated separately; this only bounds local presentation work.
+    var frameRateLimit = 0
+    private var lastSubmissionTime: CFTimeInterval = 0
+
+    /// `AVSampleBufferDisplayLayer` has no frame-rate property. The documented
+    /// way to keep a present-driven view above 60 Hz on a ProMotion panel is an
+    /// active `CADisplayLink` whose `preferredFrameRateRange` states the intent,
+    /// together with `CADisableMinimumFrameDurationOnPhone` (already in
+    /// Info.plist). Without this the panel idles at 60.
+    private var displayLink: CADisplayLink?
+    var preferredFrameRate = 0 {
+        didSet {
+            guard preferredFrameRate != oldValue else { return }
+            updateDisplayLink()
+        }
+    }
+
+    private func updateDisplayLink() {
+        // Rendering is inactive outside a session or while backgrounded, so the
+        // link must not hold the panel at a high rate then.
+        guard renderingActive, preferredFrameRate > 0 else {
+            displayLink?.invalidate()
+            displayLink = nil
+            return
+        }
+        if displayLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(displayLinkTick))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+        // The system clamps to the current panel's maximum, so asking for 120 on
+        // a 60 Hz display is harmless.
+        let rate = Float(min(preferredFrameRate, 120))
+        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: rate,
+                                                               maximum: rate,
+                                                               preferred: rate)
+    }
+
+    @objc private func displayLinkTick() { }
+
+    deinit {
+        displayLink?.invalidate()
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         configureLayer()
@@ -224,6 +292,7 @@ final class SampleBufferVideoView: UIView {
             // submitted again when the scene becomes active.
             lastPixelBuffer = nil
             videoLayer.flushAndRemoveImage()
+            updateDisplayLink()
         }
 
         guard let pixelBuffer else {
@@ -261,6 +330,19 @@ final class SampleBufferVideoView: UIView {
             }
         }
         guard videoLayer.isReadyForMoreMediaData else { return false }
+
+        // Apply the optional display cap after the readiness check so a capped
+        // frame is skipped by choice, not because the layer was back-pressured.
+        // Returning false also keeps `lastPixelBuffer` unset, letting the same
+        // buffer be presented once the interval has elapsed if no newer frame
+        // arrives.
+        if frameRateLimit > 0 {
+            let now = CACurrentMediaTime()
+            if now - lastSubmissionTime < 1.0 / Double(frameRateLimit) {
+                return false
+            }
+            lastSubmissionTime = now
+        }
 
         var formatDescription: CMVideoFormatDescription?
         guard CMVideoFormatDescriptionCreateForImageBuffer(
