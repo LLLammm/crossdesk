@@ -1,5 +1,9 @@
 name: Build iOS
 
+concurrency:
+  group: ios-preview-${{ github.ref }}
+  cancel-in-progress: true
+  
 on:
   workflow_dispatch:
     inputs:
