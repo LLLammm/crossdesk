@@ -2,29 +2,36 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-private enum RemoteKeyboardPalette {
-    static let background = adaptive(light: .systemGray4,
-                                     dark: .secondarySystemBackground)
-    static let characterKey = adaptive(light: .white,
-                                       dark: UIColor(white: 0.36, alpha: 1))
-    static let specialKey = adaptive(light: .systemGray2,
-                                     dark: UIColor(white: 0.22, alpha: 1))
-    static let pressedKey = adaptive(light: .systemGray3,
-                                     dark: UIColor(white: 0.48, alpha: 1))
-    static let keyText = Color(uiColor: .label)
-    static let keyShadow = Color.black.opacity(0.3)
+/// Releases held remote input whenever the hinge moves, so folding the device
+/// cannot leave a modifier or mouse button stuck down on the host.
+private struct HingeReleaseModifier: ViewModifier {
+    let release: () -> Void
 
-    private static func adaptive(light: UIColor, dark: UIColor) -> Color {
-        Color(uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark ? dark : light
-        })
+    func body(content: Content) -> some View {
+        if #available(iOS 27.1, *) {
+            content.onHingeChange { _, _ in release() }
+        } else {
+            content
+        }
     }
 }
 
+private enum RemoteKeyboardPalette {
+    // Low-contrast keycaps on a near-black deck, closer to a MacBook than to
+    // the iOS system keyboard this originally mirrored.
+    static let background = Color(white: 0.10)
+    static let characterKey = Color(white: 0.20)
+    static let specialKey = Color(white: 0.27)
+    static let pressedKey = Color(white: 0.38)
+    static let keyText = Color(white: 0.92)
+    static let keyShadow = Color.black.opacity(0.55)
+    static let keyHighlight = Color.white.opacity(0.06)
+}
+
 private enum RemoteKeyboardMetrics {
-    static let keySpacing: CGFloat = 5
-    static let rowSpacing: CGFloat = 6
-    static let cornerRadius: CGFloat = 7
+    static let keySpacing: CGFloat = 3
+    static let rowSpacing: CGFloat = 4
+    static let cornerRadius: CGFloat = 5
     static let panelPadding: CGFloat = 6
 }
 
@@ -80,6 +87,10 @@ struct RemoteSessionView: View {
     /// band instead of covering the video. Persisted so it survives reconnects.
     @AppStorage("iosDuoLayoutEnabled") private var duoLayoutEnabled = false
 
+    /// True while the device is folded into two panes and the keyboard deck
+    /// occupies the secondary pane.
+    @State private var foldActive = false
+
     var body: some View {
         let isPhone = UIDevice.current.userInterfaceIdiom == .phone
         let videoEdges: Edge.Set = hasVerticalSystemBar ? .all : (isPhone ? .bottom : [])
@@ -87,125 +98,46 @@ struct RemoteSessionView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             GeometryReader { proxy in
-                // Duo reserves the keyboard panel's height out of the video
-                // surface. `keyboardGeometry` exposes a fallback height before
-                // the native keyboard is measured, so this is non-zero on the
-                // first layout pass.
-                let duoInset: CGFloat = (duoLayoutEnabled && keyboardInputVisible)
-                    ? keyboardPanelSize(
-                        in: CGSize(width: proxy.size.width,
-                                   height: proxy.size.height + proxy.safeAreaInsets.bottom),
-                        bottomInset: proxy.safeAreaInsets.bottom).height
-                    : 0
-                let surfaceSize = CGSize(width: proxy.size.width,
-                                         height: max(0, proxy.size.height - duoInset))
-
-                ZStack(alignment: .topLeading) {
-                    if let videoRect = RemoteVideoGeometry.aspectFitRect(
-                        containerSize: surfaceSize,
-                        videoSize: session.displayGeometrySize
-                    ) {
-                        ZStack(alignment: .topLeading) {
-                            NativeVideoView(
-                                pixelBuffer: session.pixelBuffer,
-                                frameID: session.currentVideoFrameID,
-                                captureUptime: session.frameCaptureUptime,
-                                preferredFrameRate: session.videoSettings.applied.frameRate,
-                                onFrameSubmitted: session.recordVideoFrameSubmission,
-                                pictureInPicture: session.pictureInPicture
-                            )
-
-                            if mouseLayout == nil || mouseInput.showsHardwareCursor,
-                               !gameActive || !session.supportsRelativeMouse, let cursorPosition,
-                               session.pixelBuffer != nil {
-                                RemoteCursorOverlay(
-                                    normalizedPosition: cursorPosition,
-                                    normalizedVisualOffset:
-                                        session.remoteCursorVisualOffset,
-                                    contentSize: videoRect.size,
-                                    viewportScale: viewport.scale,
-                                    shape: visibleCursorShape
-                                )
-                                .allowsHitTesting(false)
-                            }
+                Group {
+                if #available(iOS 27.1, *), foldActive {
+                    // Folded Duo: primary pane is the remote picture, the
+                    // secondary pane is the keyboard deck, split by the system
+                    // along the hinge. The pane gets its own GeometryReader so
+                    // the aspect-fit rect and touch mapping use pane size.
+                    ArrangementView {
+                        GeometryReader { pane in
+                            videoSurface(size: pane.size)
+                                .onAppear {
+                                    surfaceFrame = CGRect(
+                                        origin: pane.frame(in: .global).origin,
+                                        size: pane.size)
+                                }
+                                .onValueChange(of: pane.size) {
+                                    surfaceFrame = CGRect(
+                                        origin: pane.frame(in: .global).origin,
+                                        size: $0)
+                                }
                         }
-                            .frame(width: videoRect.width,
-                                   height: videoRect.height)
-                            .position(x: videoRect.midX, y: videoRect.midY)
-                            .scaleEffect(viewport.scale, anchor: .center)
-                            .offset(x: viewport.offset.width + (mouseLayout?.pan.width ?? 0),
-                                    y: viewport.offset.height + (mouseLayout?.pan.height ?? 0))
+                    } secondary: {
+                        duoKeyboardPane
                     }
-
-                    RemoteTouchInputView(
-                        mouseInput: mouseInput,
-                        keyboardGeometry: keyboardInputVisible ? keyboardGeometry : nil,
-                        hardwareInputEnabled: session.isConnected && session.pixelBuffer != nil && scenePhase == .active
-                            && !gameActive && !statusMenuVisible && !disconnectConfirmationVisible
-                            && !showingFileImporter && !shortcutManagerVisible && !session.privacyScreen.unlockNotice
-                            && session.remoteUpdateMessage == nil,
-                        captureKeyboard: !keyboardInputVisible || keyboardMode != .system,
-                        sendKey: session.sendKeyState,
-                        videoSize: session.displayGeometrySize,
-                        nativeTouch: session.nativeTouchEnabled && !gameActive && scenePhase == .active,
-                        sendTouch: { session.bridge.sendTouch(contacts: $0, display: session.selectedDisplay) },
-                        virtualMousePan: mouseLayout?.pan,
-                        controlMode: session.mouseControlMode,
-                        remoteCursorPosition: session.remoteCursorPosition,
-                        remoteCursorPositionRevision: session.remoteCursorPositionRevision,
-                        viewportScale: viewport.scale,
-                        viewportOffset: viewport.offset,
-                        viewportChanged: { scale, offset in
-                            // Scale and offset describe one affine transform.
-                            // Publish them atomically so all layers observe the
-                            // same viewport.
-                            viewport = RemoteViewportState(scale: scale,
-                                                           offset: offset)
-                        },
-                        move: { x, y in
-                            mouseInput.position(x: x, y: y)
-                            cursorPosition = CGPoint(x: CGFloat(x), y: CGFloat(y))
-                            session.bridge.sendPointer(x: x, y: y, action: .move)
-                        },
-                        leftDown: { x, y in
-                            mouseInput.position(x: x, y: y)
-                            mouseInput.setGestureLeft(true)
-                        },
-                        leftUp: { x, y in
-                            mouseInput.position(x: x, y: y)
-                            mouseInput.setGestureLeft(false)
-                        },
-                        rightClick: { x, y in
-                            mouseInput.position(x: x, y: y)
-                            mouseInput.clickRight()
-                        },
-                        scroll: { x, y, dx, dy in
-                            mouseInput.position(x: x, y: y)
-                            cursorPosition = CGPoint(x: CGFloat(x), y: CGFloat(y))
-                            session.bridge.sendScrollX(x, y: y,
-                                                       deltaX: dx, deltaY: dy)
+                    .arrangementViewStyle(.split)
+                } else {
+                    videoSurface(size: proxy.size)
+                        .onAppear {
+                            surfaceFrame = CGRect(
+                                origin: proxy.frame(in: .global).origin,
+                                size: proxy.size)
                         }
-                    )
-                    .frame(width: surfaceSize.width, height: surfaceSize.height)
-                    .allowsHitTesting(!gameActive && session.pixelBuffer != nil)
-
+                        .onValueChange(of: proxy.frame(in: .global)) {
+                            surfaceFrame = CGRect(origin: $0.origin,
+                                                  size: proxy.size)
+                        }
                 }
-                .frame(width: surfaceSize.width, height: surfaceSize.height, alignment: .top)
-                .clipped()
-                .onAppear {
-                    surfaceFrame = CGRect(origin: proxy.frame(in: .global).origin,
-                                          size: surfaceSize)
                 }
-                .onValueChange(of: proxy.frame(in: .global)) {
-                    surfaceFrame = CGRect(origin: $0.origin, size: surfaceSize)
-                }
-                // Toggling Duo or showing/hiding the panel changes surfaceSize
-                // without moving the GeometryReader, so the virtual mouse layout
-                // needs its own update.
-                .onValueChange(of: surfaceSize) {
-                    surfaceFrame = CGRect(origin: proxy.frame(in: .global).origin,
-                                          size: $0)
-                }
+                .onAppear { refreshFoldState(proxy) }
+                .onValueChange(of: duoLayoutEnabled) { _ in refreshFoldState(proxy) }
+                .onValueChange(of: proxy.size) { _ in refreshFoldState(proxy) }
             }
             // Remote pointer coordinates are measured from the left edge of the video.
             .environment(\.layoutDirection, .leftToRight)
@@ -231,7 +163,7 @@ struct RemoteSessionView: View {
                 .allowsHitTesting(true)
             }
 
-            if keyboardInputVisible {
+            if keyboardInputVisible && !foldActive {
                 ZStack {
                     if keyboardMode == .system {
                         RemoteSystemKeyboard(session: session,
@@ -265,6 +197,7 @@ struct RemoteSessionView: View {
         }
         .onAppear { applyDuoLayoutIfNeeded() }
         .onValueChange(of: duoLayoutEnabled) { _ in applyDuoLayoutIfNeeded() }
+        .modifier(HingeReleaseModifier { mouseInput.releaseAll() })
         .statusBarHidden(isPhone || hasVerticalSystemBar)
         .persistentSystemOverlays(isPhone ? .hidden : .automatic)
         .alert(NSLocalizedString("升级提示", comment: ""), isPresented: Binding(
@@ -613,6 +546,125 @@ struct RemoteSessionView: View {
                                   target: mouseInput.virtualPointer)
     }
 
+    /// Remote picture plus its touch surface, laid out for the given pane.
+    /// Shared by the flat layout and the folded primary pane so both use the
+    /// same aspect-fit and pointer mapping.
+    @ViewBuilder
+    private func videoSurface(size: CGSize) -> some View {
+        let mouseLayout = virtualMouseLayout
+        ZStack(alignment: .topLeading) {
+            if let videoRect = RemoteVideoGeometry.aspectFitRect(
+                containerSize: size,
+                videoSize: session.displayGeometrySize
+            ) {
+                ZStack(alignment: .topLeading) {
+                    NativeVideoView(
+                        pixelBuffer: session.pixelBuffer,
+                        frameID: session.currentVideoFrameID,
+                        captureUptime: session.frameCaptureUptime,
+                        preferredFrameRate: session.videoSettings.applied.frameRate,
+                        onFrameSubmitted: session.recordVideoFrameSubmission,
+                        pictureInPicture: session.pictureInPicture
+                    )
+
+                    if mouseLayout == nil || mouseInput.showsHardwareCursor,
+                       !gameActive || !session.supportsRelativeMouse, let cursorPosition,
+                       session.pixelBuffer != nil {
+                        RemoteCursorOverlay(
+                            normalizedPosition: cursorPosition,
+                            normalizedVisualOffset:
+                                session.remoteCursorVisualOffset,
+                            contentSize: videoRect.size,
+                            viewportScale: viewport.scale,
+                            shape: visibleCursorShape
+                        )
+                        .allowsHitTesting(false)
+                    }
+                }
+                    .frame(width: videoRect.width,
+                           height: videoRect.height)
+                    .position(x: videoRect.midX, y: videoRect.midY)
+                    .scaleEffect(viewport.scale, anchor: .center)
+                    .offset(x: viewport.offset.width + (mouseLayout?.pan.width ?? 0),
+                            y: viewport.offset.height + (mouseLayout?.pan.height ?? 0))
+            }
+
+            RemoteTouchInputView(
+                mouseInput: mouseInput,
+                keyboardGeometry: keyboardInputVisible ? keyboardGeometry : nil,
+                hardwareInputEnabled: session.isConnected && session.pixelBuffer != nil && scenePhase == .active
+                    && !gameActive && !statusMenuVisible && !disconnectConfirmationVisible
+                    && !showingFileImporter && !shortcutManagerVisible && !session.privacyScreen.unlockNotice
+                    && session.remoteUpdateMessage == nil,
+                captureKeyboard: !keyboardInputVisible || keyboardMode != .system,
+                sendKey: session.sendKeyState,
+                videoSize: session.displayGeometrySize,
+                nativeTouch: session.nativeTouchEnabled && !gameActive && scenePhase == .active,
+                sendTouch: { session.bridge.sendTouch(contacts: $0, display: session.selectedDisplay) },
+                virtualMousePan: mouseLayout?.pan,
+                controlMode: session.mouseControlMode,
+                remoteCursorPosition: session.remoteCursorPosition,
+                remoteCursorPositionRevision: session.remoteCursorPositionRevision,
+                viewportScale: viewport.scale,
+                viewportOffset: viewport.offset,
+                viewportChanged: { scale, offset in
+                    // Scale and offset describe one affine transform. Publish
+                    // them atomically so all layers observe the same viewport.
+                    viewport = RemoteViewportState(scale: scale, offset: offset)
+                },
+                move: { x, y in
+                    mouseInput.position(x: x, y: y)
+                    cursorPosition = CGPoint(x: CGFloat(x), y: CGFloat(y))
+                    session.bridge.sendPointer(x: x, y: y, action: .move)
+                },
+                leftDown: { x, y in
+                    mouseInput.position(x: x, y: y)
+                    mouseInput.setGestureLeft(true)
+                },
+                leftUp: { x, y in
+                    mouseInput.position(x: x, y: y)
+                    mouseInput.setGestureLeft(false)
+                },
+                rightClick: { x, y in
+                    mouseInput.position(x: x, y: y)
+                    mouseInput.clickRight()
+                },
+                scroll: { x, y, dx, dy in
+                    mouseInput.position(x: x, y: y)
+                    cursorPosition = CGPoint(x: CGFloat(x), y: CGFloat(y))
+                    session.bridge.sendScrollX(x, y: y, deltaX: dx, deltaY: dy)
+                }
+            )
+            .frame(width: size.width, height: size.height)
+            .allowsHitTesting(!gameActive && session.pixelBuffer != nil)
+
+        }
+        .frame(width: size.width, height: size.height, alignment: .top)
+        .clipped()
+    }
+
+    /// Secondary pane of the folded layout. The in-app computer keyboard is used
+    /// because the system keyboard would cover the whole lower half.
+    private var duoKeyboardPane: some View {
+        remoteKeyboardPanel(bottomInset: 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(RemoteKeyboardPalette.background)
+    }
+
+    /// Updates whether the device is currently folded into two panes. Only iOS
+    /// 27.1 exposes reserved regions; older systems keep the flat layout.
+    private func refreshFoldState(_ proxy: GeometryProxy) {
+        guard duoLayoutEnabled else {
+            foldActive = false
+            return
+        }
+        if #available(iOS 27.1, *) {
+            foldActive = proxy.reservedRegions(kind: .division).contains(where: \.isActive)
+        } else {
+            foldActive = false
+        }
+    }
+
     private var dockedKeyboard: some View {
         GeometryReader { proxy in
             let containerSize = CGSize(width: proxy.size.width,
@@ -797,11 +849,21 @@ private struct RemoteKeyboardPressStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(.easeOut(duration: 0.06), value: configuration.isPressed)
             .background {
                 RoundedRectangle(cornerRadius: RemoteKeyboardMetrics.cornerRadius,
                                  style: .continuous)
                     .fill(configuration.isPressed
                           ? RemoteKeyboardPalette.pressedKey : backgroundColor)
+                    .overlay {
+                        // A hairline top edge reads as a keycap instead of a
+                        // flat rounded rectangle.
+                        RoundedRectangle(cornerRadius: RemoteKeyboardMetrics.cornerRadius,
+                                         style: .continuous)
+                            .strokeBorder(RemoteKeyboardPalette.keyHighlight,
+                                          lineWidth: 1)
+                    }
                     .shadow(color: RemoteKeyboardPalette.keyShadow, radius: 0, y: 1)
             }
     }
@@ -892,6 +954,9 @@ private struct RemoteComputerKey {
         if let title { return title.replacingOccurrences(of: "\n", with: " ") }
         switch symbol {
         case "shift": return "Shift"
+        case "control": return "Control"
+        case "command": return "Command"
+        case "option": return "Option"
         case "delete.left": return NSLocalizedString("退格", comment: "")
         default: return NSLocalizedString("键盘操作", comment: "")
         }
@@ -966,13 +1031,27 @@ private struct RemoteComputerKeyboard: View {
     @State private var activeModifiers: Set<UInt> = []
     @State private var page: RemoteComputerKeyboardPage = .input
 
-    private var commonRow: [RemoteComputerKey] { [
-        .init("Ctrl", 0x11, isModifier: true),
-        .init(RemoteShortcut.modifierName(91, platform: session.remotePlatform.rawValue), 0x5B, isModifier: true),
-        .init(RemoteShortcut.modifierName(18, platform: session.remotePlatform.rawValue), 0x12, isModifier: true),
-        .init(NSLocalizedString("空格", comment: ""), 0x20, width: 2.6),
-        .init(NSLocalizedString("回车", comment: ""), 0x0D, width: 1.4, style: .special)
-    ] }
+    private var commonRow: [RemoteComputerKey] {
+        // macOS hosts get the standard glyph keycaps; other hosts keep words so
+        // the Win/Alt keys are not mislabelled with Mac symbols.
+        let mac = session.remotePlatform.rawValue == "macos"
+        var keys: [RemoteComputerKey] = []
+        keys.append(mac
+            ? RemoteComputerKey(symbol: "control", 0x11, isModifier: true)
+            : RemoteComputerKey("Ctrl", 0x11, isModifier: true))
+        keys.append(mac
+            ? RemoteComputerKey(symbol: "command", 0x5B, isModifier: true)
+            : RemoteComputerKey(RemoteShortcut.modifierName(91, platform: session.remotePlatform.rawValue),
+                                0x5B, isModifier: true))
+        keys.append(mac
+            ? RemoteComputerKey(symbol: "option", 0x12, isModifier: true)
+            : RemoteComputerKey(RemoteShortcut.modifierName(18, platform: session.remotePlatform.rawValue),
+                                0x12, isModifier: true))
+        keys.append(RemoteComputerKey(NSLocalizedString("空格", comment: ""), 0x20, width: 2.6))
+        keys.append(RemoteComputerKey(NSLocalizedString("回车", comment: ""), 0x0D,
+                                      width: 1.4, style: .special))
+        return keys
+    }
 
     var body: some View {
         VStack(spacing: 0) {
